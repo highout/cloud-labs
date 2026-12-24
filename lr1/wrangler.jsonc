@@ -1,0 +1,12 @@
+{
+	"name": "lr1-book-club",
+	"main": "src/index.js",
+	"compatibility_date": "2026-09-01",
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "lr1-db",
+			"database_id": "f9d6adb8-b17a-4c57-8ba5-74f9c0b5fb03"
+		}
+	]
+}
