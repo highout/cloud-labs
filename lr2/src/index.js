@@ -1,21 +1,12 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { userFromRequest } from './auth.js';
 
 const PAGE_SIZE = 12;
-const MAX_AGE = 30;
 
 const app = new Hono();
 
 let readCounter = 0;
-
-function checkAdmin(c) {
-  const token = c.env.ADMIN_TOKEN;
-  if (!token) return false;
-  const auth = c.req.header('authorization') || '';
-  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-  const headerToken = (c.req.header('x-admin-token') || '').trim();
-  return bearer === token || headerToken === token;
-}
 
 const meetingCreateSchema = z.object({
   book_title: z.string().trim().min(1),
@@ -26,17 +17,73 @@ const meetingCreateSchema = z.object({
     typeof v === 'boolean' ? (v ? 1 : 0) : v
   ),
   seats: z.coerce.number().int().min(0).max(10000),
+  owner_uid: z.string().trim().min(1).optional(),
 });
 
-const meetingPatchSchema = meetingCreateSchema.partial();
+const meetingPatchSchema = meetingCreateSchema
+  .omit({ owner_uid: true })
+  .partial();
 
 const reviewCreateSchema = z.object({
   score: z.coerce.number().int().min(1).max(5),
   text: z.string().trim().min(1).max(2000),
 });
 
+function bumpReadHeader(c) {
+  readCounter += 1;
+  c.header('X-Read-Count', String(readCounter));
+}
+
+app.use('*', async (c, next) => {
+  await next();
+  c.res.headers.set('cache-control', 'no-store');
+});
+
+async function requireUser(c) {
+  if (c.req.method === 'GET') return null;
+  const user = await userFromRequest(c.req.raw, c.env);
+  if (!user?.uid) {
+    return c.json(
+      { error: user?.error || 'Unauthorized' },
+      user?.status || 401
+    );
+  }
+  c.set('uid', user.uid);
+  return null;
+}
+
+app.post('/meetings', async (c, next) => {
+  const denied = await requireUser(c);
+  if (denied) return denied;
+  return next();
+});
+
+app.patch('/meetings/:id', async (c, next) => {
+  const denied = await requireUser(c);
+  if (denied) return denied;
+  return next();
+});
+
+app.delete('/meetings/:id', async (c, next) => {
+  const denied = await requireUser(c);
+  if (denied) return denied;
+  return next();
+});
+
+app.post('/meetings/:id/reviews', async (c, next) => {
+  const denied = await requireUser(c);
+  if (denied) return denied;
+  return next();
+});
+
 app.get('/health', (c) => {
-  return c.json({ ok: true, service: 'lr1-book-club', variant: 'B07' });
+  return c.json({
+    ok: true,
+    service: 'lr1-book-club',
+    variant: 'B07',
+    auth: 'firebase',
+    access: 'owner_public',
+  });
 });
 
 app.get('/meetings', async (c) => {
@@ -76,7 +123,7 @@ app.get('/meetings', async (c) => {
 
   const rowsRes = await c.env.DB
     .prepare(
-      `SELECT id, book_title, author, meets_on, pages, online, seats
+      `SELECT id, book_title, author, meets_on, pages, online, seats, owner_uid
        FROM meetings
        ${whereSql}
        ORDER BY meets_on ASC, id ASC
@@ -85,9 +132,7 @@ app.get('/meetings', async (c) => {
     .bind(...params, PAGE_SIZE, offset)
     .all();
 
-  readCounter += 1;
-  c.header('Cache-Control', `public, max-age=${MAX_AGE}`);
-  c.header('X-Read-Count', String(readCounter));
+  bumpReadHeader(c);
 
   return c.json({
     page,
@@ -105,7 +150,7 @@ app.get('/meetings/:id', async (c) => {
 
   const meeting = await c.env.DB
     .prepare(
-      `SELECT id, book_title, author, meets_on, pages, online, seats
+      `SELECT id, book_title, author, meets_on, pages, online, seats, owner_uid
        FROM meetings WHERE id = ?`
     )
     .bind(id)
@@ -123,9 +168,7 @@ app.get('/meetings/:id', async (c) => {
     .bind(id)
     .all();
 
-  readCounter += 1;
-  c.header('Cache-Control', `public, max-age=${MAX_AGE}`);
-  c.header('X-Read-Count', String(readCounter));
+  bumpReadHeader(c);
 
   return c.json({
     ...meeting,
@@ -134,9 +177,7 @@ app.get('/meetings/:id', async (c) => {
 });
 
 app.post('/meetings', async (c) => {
-  if (!checkAdmin(c)) {
-    return c.json({ error: 'Unauthorized' }, 401);
-  }
+  const uid = c.get('uid');
 
   let body;
   try {
@@ -151,42 +192,40 @@ app.post('/meetings', async (c) => {
   }
 
   const d = parsed.data;
-  const info = await c.env.DB
-    .prepare(
-      `INSERT INTO meetings (book_title, author, meets_on, pages, online, seats)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .bind(d.book_title, d.author, d.meets_on, d.pages, d.online, d.seats)
-    .run();
+  if (d.owner_uid !== undefined && d.owner_uid !== uid) {
+    return c.json({ error: 'owner_uid не ваш' }, 403);
+  }
 
   const created = await c.env.DB
     .prepare(
-      `SELECT id, book_title, author, meets_on, pages, online, seats
-       FROM meetings WHERE id = ?`
+      `INSERT INTO meetings (book_title, author, meets_on, pages, online, seats, owner_uid)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       RETURNING id, book_title, author, meets_on, pages, online, seats, owner_uid`
     )
-    .bind(info.meta.last_row_id)
+    .bind(d.book_title, d.author, d.meets_on, d.pages, d.online, d.seats, uid)
     .first();
 
   return c.json(created, 201);
 });
 
 app.patch('/meetings/:id', async (c) => {
-  if (!checkAdmin(c)) {
-    return c.json({ error: 'Unauthorized' }, 401);
-  }
-
+  const uid = c.get('uid');
   const id = Number.parseInt(c.req.param('id'), 10);
   if (!Number.isInteger(id) || id <= 0) {
     return c.json({ error: 'Invalid meeting id' }, 400);
   }
 
   const existing = await c.env.DB
-    .prepare('SELECT id FROM meetings WHERE id = ?')
+    .prepare('SELECT id, owner_uid FROM meetings WHERE id = ?')
     .bind(id)
     .first();
 
   if (!existing) {
     return c.json({ error: 'Meeting not found' }, 404);
+  }
+
+  if (!existing.owner_uid || existing.owner_uid !== uid) {
+    return c.json({ error: 'Forbidden' }, 403);
   }
 
   let body;
@@ -212,37 +251,33 @@ app.patch('/meetings/:id', async (c) => {
     }
   }
 
-  if (fields.length > 0) {
-    values.push(id);
-    await c.env.DB
-      .prepare(`UPDATE meetings SET ${fields.join(', ')} WHERE id = ?`)
-      .bind(...values)
-      .run();
+  if (!fields.length) {
+    return c.json({ error: 'немає полів для зміни' }, 400);
   }
 
+  values.push(id);
   const updated = await c.env.DB
     .prepare(
-      `SELECT id, book_title, author, meets_on, pages, online, seats
-       FROM meetings WHERE id = ?`
+      `UPDATE meetings
+       SET ${fields.join(', ')}
+       WHERE id = ?
+       RETURNING id, book_title, author, meets_on, pages, online, seats, owner_uid`
     )
-    .bind(id)
+    .bind(...values)
     .first();
 
   return c.json(updated, 200);
 });
 
 app.delete('/meetings/:id', async (c) => {
-  if (!checkAdmin(c)) {
-    return c.json({ error: 'Unauthorized' }, 401);
-  }
-
+  const uid = c.get('uid');
   const id = Number.parseInt(c.req.param('id'), 10);
   if (!Number.isInteger(id) || id <= 0) {
     return c.json({ error: 'Invalid meeting id' }, 400);
   }
 
   const existing = await c.env.DB
-    .prepare('SELECT id FROM meetings WHERE id = ?')
+    .prepare('SELECT id, owner_uid FROM meetings WHERE id = ?')
     .bind(id)
     .first();
 
@@ -250,17 +285,19 @@ app.delete('/meetings/:id', async (c) => {
     return c.json({ error: 'Meeting not found' }, 404);
   }
 
-  await c.env.DB.prepare('DELETE FROM reviews WHERE meeting_id = ?').bind(id).run();
-  await c.env.DB.prepare('DELETE FROM meetings WHERE id = ?').bind(id).run();
+  if (!existing.owner_uid || existing.owner_uid !== uid) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM reviews WHERE meeting_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM meetings WHERE id = ?').bind(id),
+  ]);
 
   return c.body(null, 204);
 });
 
 app.post('/meetings/:id/reviews', async (c) => {
-  if (!checkAdmin(c)) {
-    return c.json({ error: 'Unauthorized' }, 401);
-  }
-
   const id = Number.parseInt(c.req.param('id'), 10);
   if (!Number.isInteger(id) || id <= 0) {
     return c.json({ error: 'Invalid meeting id' }, 400);
@@ -288,20 +325,13 @@ app.post('/meetings/:id/reviews', async (c) => {
   }
 
   const createdAt = new Date().toISOString();
-  const info = await c.env.DB
-    .prepare(
-      `INSERT INTO reviews (meeting_id, score, text, created_at)
-       VALUES (?, ?, ?, ?)`
-    )
-    .bind(id, parsed.data.score, parsed.data.text, createdAt)
-    .run();
-
   const created = await c.env.DB
     .prepare(
-      `SELECT id, meeting_id, score, text, created_at
-       FROM reviews WHERE id = ?`
+      `INSERT INTO reviews (meeting_id, score, text, created_at)
+       VALUES (?, ?, ?, ?)
+       RETURNING id, meeting_id, score, text, created_at`
     )
-    .bind(info.meta.last_row_id)
+    .bind(id, parsed.data.score, parsed.data.text, createdAt)
     .first();
 
   return c.json(created, 201);
