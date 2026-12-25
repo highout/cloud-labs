@@ -1,20 +1,12 @@
-import fs from 'node:fs';
-
 const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:8787';
 
 function loadToken() {
-  if (process.env.ADMIN_TOKEN) return process.env.ADMIN_TOKEN.trim();
-  if (fs.existsSync('.dev.vars')) {
-    const raw = fs.readFileSync('.dev.vars', 'utf8');
-    const line = raw.split(/\r?\n/).find((l) => l.startsWith('ADMIN_TOKEN='));
-    if (line) return line.slice('ADMIN_TOKEN='.length).trim();
-  }
-  return '';
+  return (process.env.ID_TOKEN || '').trim();
 }
 
 const token = loadToken();
 if (!token) {
-  console.error('ADMIN_TOKEN not found in env or .dev.vars');
+  console.error('ID_TOKEN not found in env');
   process.exit(1);
 }
 
